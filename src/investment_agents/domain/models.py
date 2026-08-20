@@ -24,6 +24,7 @@ class Provenance(BaseModel):
     retrieved_at: datetime
     known_at: datetime
     source_record_id: str | None = None
+    raw_payload_id: int | None = Field(default=None, gt=0)
 
 
 class Company(BaseModel):
@@ -62,6 +63,8 @@ class FinancialFact(BaseModel):
 
     company: Company
     concept: str = Field(min_length=1)
+    source_concept: str | None = None
+    statement: str | None = None
     value: Decimal
     unit: str = Field(min_length=1)
     period_start: date | None = None
@@ -76,3 +79,32 @@ class FinancialFact(BaseModel):
         if self.period_start and self.period_start > self.period_end:
             raise ValueError("period_start must not be after period_end")
         return self
+
+
+class MacroObservation(BaseModel):
+    """A numeric macroeconomic observation with vintage-aware provenance."""
+
+    model_config = ConfigDict(frozen=True)
+
+    series_id: str = Field(min_length=1)
+    observed_on: date
+    value: Decimal
+    unit: str = Field(min_length=1)
+    frequency: str = Field(min_length=1)
+    provenance: Provenance
+
+
+class MarketQuote(BaseModel):
+    """A point-in-time market quote linked back to an immutable raw payload."""
+
+    model_config = ConfigDict(frozen=True)
+
+    symbol: str = Field(pattern=r"^\d{6}$")
+    market: str = Field(min_length=1, max_length=10)
+    observed_at: datetime
+    price: Decimal = Field(ge=0)
+    currency: str = Field(default="KRW", min_length=3, max_length=3)
+    change: Decimal | None = None
+    change_percent: Decimal | None = None
+    volume: Decimal | None = Field(default=None, ge=0)
+    provenance: Provenance

@@ -34,9 +34,8 @@ Sources -> Collector -> Normalization/Validation -> Financial Statements
 
 ## 현재 단계
 
-1단계 프로젝트 기반과 공통 데이터 계약이 구현되어 있습니다. OpenDART 커넥터는
-기업개황, 공시목록, 전체 재무제표 조회를 지원합니다. `.env`에 새 키를 입력한 뒤
-다음 명령으로 연결을 확인할 수 있습니다.
+API 연결, 감사 가능한 원본 수집, 데이터 표준화·검증 계층이 구현되어 있습니다.
+`.env`에 키를 입력한 뒤 다음 명령으로 개별 연결을 확인할 수 있습니다.
 
 ```text
 python -m investment_agents.cli check-dart
@@ -68,4 +67,25 @@ python -m investment_agents.cli collect-korea
 python -m investment_agents.cli collect-sec --cik 0000320193
 ```
 
-다음 단계에서는 저장된 원본의 스키마·단위·기간을 검증하고 표준 데이터로 변환합니다.
+## Normalization / Validation
+
+표준화 에이전트는 DART·SEC 재무수치를 공통 계정명, Decimal 값, 회계기간, 통화,
+공개시점으로 변환합니다. FRED 관측값과 NHPLUG 현재가도 각각 표준 거시지표와
+시장가격 모델로 저장합니다. 모든 파생 레코드는 원본 payload ID로 역추적할 수 있고,
+결측값이나 잘못된 숫자·날짜는 조용히 제외하지 않고 검증 이슈로 기록합니다.
+
+저장된 삼성전자·FRED·NHPLUG 원본을 표준화하려면 다음 명령을 실행합니다.
+
+```text
+python -m investment_agents.cli normalize
+```
+
+저장된 SEC XBRL도 함께 표준화하려면 CIK를 지정합니다.
+
+```text
+python -m investment_agents.cli normalize --sec-cik 0000320193
+```
+
+동일 원본을 다시 실행해도 파생 재무 레코드는 원자적으로 재구축되어 중복되지 않습니다.
+다음 단계는 표준 재무수치를 재무상태표·손익계산서·현금흐름표로 조립하고 핵심 비율을
+계산하는 Financial Statement Agent입니다.

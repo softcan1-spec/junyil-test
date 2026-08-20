@@ -12,6 +12,11 @@ from investment_agents.agents.data_collector import (
     nhplug_collection_tasks,
     sec_collection_tasks,
 )
+from investment_agents.agents.normalization import (
+    NormalizationAgent,
+    NormalizationReport,
+    NormalizationResult,
+)
 
 __all__ = [
     "CollectionItemResult",
@@ -20,6 +25,9 @@ __all__ = [
     "CollectionRunStatus",
     "CollectionTask",
     "DataCollectorAgent",
+    "NormalizationAgent",
+    "NormalizationReport",
+    "NormalizationResult",
     "dart_collection_tasks",
     "fred_collection_tasks",
     "nhplug_collection_tasks",

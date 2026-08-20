@@ -3,13 +3,27 @@
 import hashlib
 import json
 import sqlite3
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
-from investment_agents.domain import FinancialFact
+from investment_agents.domain import FinancialFact, MacroObservation, MarketQuote
+
+
+@dataclass(frozen=True)
+class RawPayloadRecord:
+    id: int
+    source: str
+    endpoint: str
+    entity_key: str
+    retrieved_at: datetime
+    known_at: datetime
+    source_url: str
+    payload: dict[str, Any]
 
 
 class SqliteStore:
@@ -97,6 +111,8 @@ class SqliteStore:
                 id INTEGER PRIMARY KEY,
                 company_key TEXT NOT NULL,
                 concept TEXT NOT NULL,
+                source_concept TEXT,
+                statement TEXT,
                 value TEXT NOT NULL,
                 unit TEXT NOT NULL,
                 period_start TEXT,
@@ -107,6 +123,7 @@ class SqliteStore:
                 source TEXT NOT NULL,
                 source_url TEXT NOT NULL,
                 source_record_id TEXT,
+                raw_payload_id INTEGER REFERENCES raw_payloads(id),
                 retrieved_at TEXT NOT NULL,
                 known_at TEXT NOT NULL,
                 UNIQUE(
@@ -117,9 +134,99 @@ class SqliteStore:
 
             CREATE INDEX IF NOT EXISTS idx_financial_fact_lookup
                 ON financial_facts(company_key, concept, period_end DESC);
+
+            CREATE TABLE IF NOT EXISTS macro_observations (
+                id INTEGER PRIMARY KEY,
+                series_id TEXT NOT NULL,
+                observed_on TEXT NOT NULL,
+                value TEXT NOT NULL,
+                unit TEXT NOT NULL,
+                frequency TEXT NOT NULL,
+                source_url TEXT NOT NULL,
+                source_record_id TEXT,
+                raw_payload_id INTEGER NOT NULL REFERENCES raw_payloads(id),
+                retrieved_at TEXT NOT NULL,
+                known_at TEXT NOT NULL,
+                UNIQUE(series_id, observed_on, known_at, raw_payload_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_macro_observation_lookup
+                ON macro_observations(series_id, observed_on DESC, known_at DESC);
+
+            CREATE TABLE IF NOT EXISTS market_quotes (
+                id INTEGER PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                market TEXT NOT NULL,
+                observed_at TEXT NOT NULL,
+                price TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                change_value TEXT,
+                change_percent TEXT,
+                volume TEXT,
+                source_url TEXT NOT NULL,
+                raw_payload_id INTEGER NOT NULL REFERENCES raw_payloads(id),
+                retrieved_at TEXT NOT NULL,
+                known_at TEXT NOT NULL,
+                UNIQUE(raw_payload_id, symbol, market)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_market_quote_lookup
+                ON market_quotes(symbol, market, observed_at DESC);
+
+            CREATE TABLE IF NOT EXISTS normalization_issues (
+                id INTEGER PRIMARY KEY,
+                raw_payload_id INTEGER NOT NULL REFERENCES raw_payloads(id),
+                source TEXT NOT NULL,
+                record_key TEXT,
+                code TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(raw_payload_id, source, record_key, code, detail)
+            );
+            """
+        )
+        self._ensure_column("financial_facts", "source_concept", "TEXT")
+        self._ensure_column("financial_facts", "statement", "TEXT")
+        self._ensure_column("financial_facts", "raw_payload_id", "INTEGER")
+        self._deduplicate_financial_facts()
+        self.connection.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_financial_fact_identity
+            ON financial_facts (
+                company_key, concept, unit,
+                COALESCE(period_start, ''), period_end,
+                COALESCE(fiscal_period, ''), COALESCE(is_consolidated, -1),
+                source, COALESCE(source_record_id, '')
+            )
             """
         )
         self.connection.commit()
+
+    def _ensure_column(self, table: str, column: str, definition: str) -> None:
+        columns = {
+            str(row["name"])
+            for row in self.connection.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in columns:
+            self.connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    def _deduplicate_financial_facts(self) -> None:
+        """Keep the earliest row for identical facts created before the v2 unique index."""
+
+        self.connection.execute(
+            """
+            DELETE FROM financial_facts
+            WHERE id NOT IN (
+                SELECT MIN(id)
+                FROM financial_facts
+                GROUP BY
+                    company_key, concept, unit,
+                    COALESCE(period_start, ''), period_end,
+                    COALESCE(fiscal_period, ''), COALESCE(is_consolidated, -1),
+                    source, COALESCE(source_record_id, '')
+            )
+            """
+        )
 
     def start_collection_run(
         self,
@@ -268,6 +375,37 @@ class SqliteStore:
         ).fetchone()
         return json.loads(row["payload_json"]) if row else None
 
+    def latest_raw_record(
+        self,
+        *,
+        source: str,
+        endpoint: str,
+        entity_key: str,
+    ) -> RawPayloadRecord | None:
+        row = self.connection.execute(
+            """
+            SELECT id, source, endpoint, entity_key, retrieved_at, known_at,
+                   source_url, payload_json
+            FROM raw_payloads
+            WHERE source = ? AND endpoint = ? AND entity_key = ?
+            ORDER BY retrieved_at DESC, id DESC
+            LIMIT 1
+            """,
+            (source, endpoint, entity_key),
+        ).fetchone()
+        if row is None:
+            return None
+        return RawPayloadRecord(
+            id=int(row["id"]),
+            source=str(row["source"]),
+            endpoint=str(row["endpoint"]),
+            entity_key=str(row["entity_key"]),
+            retrieved_at=datetime.fromisoformat(row["retrieved_at"]),
+            known_at=datetime.fromisoformat(row["known_at"]),
+            source_url=str(row["source_url"]),
+            payload=json.loads(row["payload_json"]),
+        )
+
     @staticmethod
     def _company_key(fact: FinancialFact) -> str:
         if fact.company.cik:
@@ -279,30 +417,16 @@ class SqliteStore:
     def save_financial_fact(self, fact: FinancialFact) -> int:
         """Store a normalized Decimal value without floating-point conversion."""
 
-        values = (
-            self._company_key(fact),
-            fact.concept,
-            str(Decimal(fact.value)),
-            fact.unit,
-            fact.period_start.isoformat() if fact.period_start else None,
-            fact.period_end.isoformat(),
-            fact.fiscal_year,
-            fact.fiscal_period,
-            int(fact.is_consolidated) if fact.is_consolidated is not None else None,
-            fact.provenance.source.value,
-            str(fact.provenance.source_url),
-            fact.provenance.source_record_id,
-            fact.provenance.retrieved_at.isoformat(),
-            fact.provenance.known_at.isoformat(),
-        )
+        values = self._financial_fact_values(fact)
         with self.connection:
             cursor = self.connection.execute(
                 """
                 INSERT OR IGNORE INTO financial_facts (
-                    company_key, concept, value, unit, period_start, period_end,
+                    company_key, concept, source_concept, statement,
+                    value, unit, period_start, period_end,
                     fiscal_year, fiscal_period, is_consolidated, source,
-                    source_url, source_record_id, retrieved_at, known_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_url, source_record_id, raw_payload_id, retrieved_at, known_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 values,
             )
@@ -318,15 +442,210 @@ class SqliteStore:
                 (
                     values[0],
                     values[1],
-                    values[3],
-                    values[4],
                     values[5],
+                    values[6],
                     values[7],
-                    values[8],
                     values[9],
+                    values[10],
                     values[11],
+                    values[13],
                 ),
             ).fetchone()
         if row is None:
             raise RuntimeError("Failed to save or find financial fact")
+        return int(row["id"])
+
+    def save_financial_facts(self, facts: Sequence[FinancialFact]) -> int:
+        """Insert many validated facts in one transaction for large XBRL payloads."""
+
+        if not facts:
+            return 0
+        values = [self._financial_fact_values(fact) for fact in facts]
+        before = self.connection.total_changes
+        with self.connection:
+            self.connection.executemany(
+                """
+                INSERT OR IGNORE INTO financial_facts (
+                    company_key, concept, source_concept, statement,
+                    value, unit, period_start, period_end,
+                    fiscal_year, fiscal_period, is_consolidated, source,
+                    source_url, source_record_id, raw_payload_id, retrieved_at, known_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                values,
+            )
+        return self.connection.total_changes - before
+
+    def replace_financial_facts(
+        self,
+        *,
+        raw_payload_id: int,
+        source: str,
+        facts: Sequence[FinancialFact],
+    ) -> int:
+        """Atomically rebuild derived facts for one immutable raw payload."""
+
+        if any(
+            fact.provenance.raw_payload_id != raw_payload_id
+            or fact.provenance.source.value != source
+            for fact in facts
+        ):
+            raise ValueError("replacement facts must match raw payload and source")
+        values = [self._financial_fact_values(fact) for fact in facts]
+        with self.connection:
+            self.connection.execute(
+                "DELETE FROM financial_facts WHERE raw_payload_id = ? AND source = ?",
+                (raw_payload_id, source),
+            )
+            if values:
+                self.connection.executemany(
+                    """
+                    INSERT OR IGNORE INTO financial_facts (
+                        company_key, concept, source_concept, statement,
+                        value, unit, period_start, period_end,
+                        fiscal_year, fiscal_period, is_consolidated, source,
+                        source_url, source_record_id, raw_payload_id, retrieved_at, known_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    values,
+                )
+        row = self.connection.execute(
+            "SELECT COUNT(*) AS count FROM financial_facts WHERE raw_payload_id = ? AND source = ?",
+            (raw_payload_id, source),
+        ).fetchone()
+        return int(row["count"])
+
+    def _financial_fact_values(self, fact: FinancialFact) -> tuple[Any, ...]:
+        return (
+            self._company_key(fact),
+            fact.concept,
+            fact.source_concept,
+            fact.statement,
+            str(Decimal(fact.value)),
+            fact.unit,
+            fact.period_start.isoformat() if fact.period_start else None,
+            fact.period_end.isoformat(),
+            fact.fiscal_year,
+            fact.fiscal_period,
+            int(fact.is_consolidated) if fact.is_consolidated is not None else None,
+            fact.provenance.source.value,
+            str(fact.provenance.source_url),
+            fact.provenance.source_record_id,
+            fact.provenance.raw_payload_id,
+            fact.provenance.retrieved_at.isoformat(),
+            fact.provenance.known_at.isoformat(),
+        )
+
+    def save_macro_observation(self, observation: MacroObservation) -> int:
+        if observation.provenance.raw_payload_id is None:
+            raise ValueError("Macro observation requires raw_payload_id provenance")
+        values = (
+            observation.series_id,
+            observation.observed_on.isoformat(),
+            str(Decimal(observation.value)),
+            observation.unit,
+            observation.frequency,
+            str(observation.provenance.source_url),
+            observation.provenance.source_record_id,
+            observation.provenance.raw_payload_id,
+            observation.provenance.retrieved_at.isoformat(),
+            observation.provenance.known_at.isoformat(),
+        )
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                INSERT OR IGNORE INTO macro_observations (
+                    series_id, observed_on, value, unit, frequency, source_url,
+                    source_record_id, raw_payload_id, retrieved_at, known_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                values,
+            )
+            if cursor.lastrowid:
+                return int(cursor.lastrowid)
+            row = self.connection.execute(
+                """
+                SELECT id FROM macro_observations
+                WHERE series_id = ? AND observed_on = ? AND known_at = ?
+                  AND raw_payload_id = ?
+                """,
+                (values[0], values[1], values[9], values[7]),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("Failed to save or find macro observation")
+        return int(row["id"])
+
+    def save_market_quote(self, quote: MarketQuote) -> int:
+        if quote.provenance.raw_payload_id is None:
+            raise ValueError("Market quote requires raw_payload_id provenance")
+        values = (
+            quote.symbol,
+            quote.market,
+            quote.observed_at.isoformat(),
+            str(Decimal(quote.price)),
+            quote.currency,
+            str(Decimal(quote.change)) if quote.change is not None else None,
+            str(Decimal(quote.change_percent)) if quote.change_percent is not None else None,
+            str(Decimal(quote.volume)) if quote.volume is not None else None,
+            str(quote.provenance.source_url),
+            quote.provenance.raw_payload_id,
+            quote.provenance.retrieved_at.isoformat(),
+            quote.provenance.known_at.isoformat(),
+        )
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                INSERT OR IGNORE INTO market_quotes (
+                    symbol, market, observed_at, price, currency, change_value,
+                    change_percent, volume, source_url, raw_payload_id,
+                    retrieved_at, known_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                values,
+            )
+            if cursor.lastrowid:
+                return int(cursor.lastrowid)
+            row = self.connection.execute(
+                """
+                SELECT id FROM market_quotes
+                WHERE raw_payload_id = ? AND symbol = ? AND market = ?
+                """,
+                (values[9], values[0], values[1]),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("Failed to save or find market quote")
+        return int(row["id"])
+
+    def save_normalization_issue(
+        self,
+        *,
+        raw_payload_id: int,
+        source: str,
+        code: str,
+        detail: str,
+        record_key: str | None = None,
+    ) -> int:
+        created_at = datetime.now(UTC).isoformat()
+        values = (raw_payload_id, source, record_key, code, detail, created_at)
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                INSERT OR IGNORE INTO normalization_issues (
+                    raw_payload_id, source, record_key, code, detail, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                values,
+            )
+            if cursor.lastrowid:
+                return int(cursor.lastrowid)
+            row = self.connection.execute(
+                """
+                SELECT id FROM normalization_issues
+                WHERE raw_payload_id = ? AND source = ? AND record_key IS ?
+                  AND code = ? AND detail = ?
+                """,
+                values[:5],
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("Failed to save or find normalization issue")
         return int(row["id"])

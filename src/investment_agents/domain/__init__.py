@@ -5,7 +5,17 @@ from investment_agents.domain.models import (
     DataSource,
     Filing,
     FinancialFact,
+    MacroObservation,
+    MarketQuote,
     Provenance,
 )
 
-__all__ = ["Company", "DataSource", "Filing", "FinancialFact", "Provenance"]
+__all__ = [
+    "Company",
+    "DataSource",
+    "Filing",
+    "FinancialFact",
+    "MacroObservation",
+    "MarketQuote",
+    "Provenance",
+]

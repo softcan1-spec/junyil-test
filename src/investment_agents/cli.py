@@ -8,6 +8,8 @@ from pathlib import Path
 from investment_agents.agents import (
     CollectionReport,
     DataCollectorAgent,
+    NormalizationAgent,
+    NormalizationReport,
     dart_collection_tasks,
     fred_collection_tasks,
     nhplug_collection_tasks,
@@ -161,6 +163,32 @@ def collect_sec(cik: str) -> None:
     _print_collection_report(report)
 
 
+def normalize_data(
+    *,
+    corp_code: str,
+    symbol: str,
+    business_year: int,
+    fred_series: list[str],
+    sec_cik: str | None,
+) -> None:
+    with SqliteStore(_database_path()) as store:
+        agent = NormalizationAgent(store)
+        results = [
+            agent.normalize_dart(corp_code=corp_code, business_year=business_year),
+            *(agent.normalize_fred(series_id=series_id) for series_id in fred_series),
+            agent.normalize_market(symbol=symbol),
+        ]
+        if sec_cik:
+            results.append(agent.normalize_sec(cik=sec_cik))
+        report = NormalizationReport(results=results)
+
+    print(f"표준화 완료: 레코드 {report.records_written}개 / 검증 이슈 {report.issues}개")
+    for result in report.results:
+        print(
+            f"- {result.source.value}: 레코드 {result.records_written}개 / 이슈 {result.issues}개"
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Investment Agents connection checks")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -214,6 +242,30 @@ def main() -> None:
     )
     collect_sec_parser.add_argument("--cik", default="0000320193", help="SEC CIK")
 
+    normalize_parser = subparsers.add_parser(
+        "normalize",
+        help="저장된 원본을 검증된 공통 데이터 모델로 변환",
+    )
+    normalize_parser.add_argument("--corp-code", default="00126380", help="DART 고유번호")
+    normalize_parser.add_argument("--symbol", default="005930", help="국내 주식 종목코드")
+    normalize_parser.add_argument(
+        "--business-year",
+        type=int,
+        default=today.year - 1,
+        help="DART 재무제표 사업연도",
+    )
+    normalize_parser.add_argument(
+        "--fred-series",
+        action="append",
+        default=["FEDFUNDS"],
+        help="정규화할 FRED 시리즈 ID",
+    )
+    normalize_parser.add_argument(
+        "--sec-cik",
+        default=None,
+        help="SEC XBRL도 정규화할 경우 CIK 지정",
+    )
+
     args = parser.parse_args()
     if args.command == "check-dart":
         check_dart(args.corp_code)
@@ -234,6 +286,14 @@ def main() -> None:
         )
     elif args.command == "collect-sec":
         collect_sec(args.cik)
+    elif args.command == "normalize":
+        normalize_data(
+            corp_code=args.corp_code,
+            symbol=args.symbol,
+            business_year=args.business_year,
+            fred_series=args.fred_series,
+            sec_cik=args.sec_cik,
+        )
 
 
 if __name__ == "__main__":

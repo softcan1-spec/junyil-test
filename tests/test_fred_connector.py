@@ -38,6 +38,54 @@ def test_observations_support_vintage_dates() -> None:
     assert observations[0]["date"] == "2019-10-01"
 
 
+def test_observations_support_explicit_alfred_vintage() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["vintage_dates"] == "2020-01-01"
+        assert request.url.params["output_type"] == "1"
+        return httpx.Response(
+            200,
+            json={
+                "observations": [
+                    {
+                        "date": "2019-10-01",
+                        "realtime_start": "2020-01-01",
+                        "realtime_end": "2020-01-01",
+                        "value": "21751.238",
+                    }
+                ]
+            },
+        )
+
+    with FredClient("a" * 32, transport=httpx.MockTransport(handler)) as client:
+        observations = client.get_observations(
+            "GDP",
+            vintage_dates=["2020-01-01"],
+            output_type=1,
+        )
+
+    assert observations[0]["realtime_start"] == "2020-01-01"
+
+
+def test_observations_reject_mixed_vintage_modes() -> None:
+    with FredClient("a" * 32) as client, pytest.raises(ValueError, match="cannot be combined"):
+        client.get_observations(
+            "GDP",
+            realtime_start="2020-01-01",
+            vintage_dates=["2020-01-01"],
+        )
+
+
+def test_get_vintage_dates_calls_official_endpoint() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/fred/series/vintagedates"
+        return httpx.Response(200, json={"vintage_dates": ["2019-12-20", "2020-01-30"]})
+
+    with FredClient("a" * 32, transport=httpx.MockTransport(handler)) as client:
+        dates = client.get_vintage_dates("GDP")
+
+    assert dates == ["2019-12-20", "2020-01-30"]
+
+
 def test_fred_error_does_not_include_secret_key() -> None:
     secret = "s" * 32
     transport = httpx.MockTransport(

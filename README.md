@@ -35,6 +35,8 @@ Sources -> Collector -> Normalization/Validation -> Financial Statements
 ## 현재 단계
 
 API 연결, 감사 가능한 원본 수집, 데이터 표준화·검증 계층이 구현되어 있습니다.
+OpenDART 공식 XBRL taxonomy, SEC 공식 Financial Statement Data Sets 대조,
+ALFRED 시점 데이터 수집도 지원합니다.
 `.env`에 키를 입력한 뒤 다음 명령으로 개별 연결을 확인할 수 있습니다.
 
 ```text
@@ -44,8 +46,8 @@ python -m investment_agents.cli check-sec
 python -m investment_agents.cli check-nhplug --symbol 005930
 ```
 
-NHPLUG 커넥터는 공식 SDK를 사용한 국내 주식 현재가 조회 전용입니다. 주문 API는
-노출하지 않으며 `NHPLUG_ENABLE_TRADING=false`일 때만 연결 확인을 실행합니다.
+NHPLUG 커넥터는 공식 SDK를 사용해 국내 주식 현재가와 기간별 일봉을 조회합니다.
+주문 API는 노출하지 않으며 `NHPLUG_ENABLE_TRADING=false`일 때만 연결 확인을 실행합니다.
 
 ## Data Collector Agent
 
@@ -86,6 +88,63 @@ python -m investment_agents.cli normalize
 python -m investment_agents.cli normalize --sec-cik 0000320193
 ```
 
+## 국내 과거 데이터
+
+DART가 제공하는 2015년 이후 자료에서 연도별 1분기(`Q1`), 반기 누적(`H1`),
+3분기 누적(`Q3YTD`), 사업연도(`FY`) 재무제표를 구분해 수집합니다. 같은 보고서의
+배당, 발행·자기·유통주식수, 증자·감자 현황 원본도 함께 보존합니다. 기본값은 최근
+5개 사업연도이며 `--start-year`로 최대 2015년까지 넓힐 수 있습니다.
+
+NHPLUG 공식 기간별 시세에서는 일별 OHLCV, 기준가, 거래대금과 권리락·배당락 및
+액면/주식 분할·병합 코드를 저장합니다. 공식 응답에는 수정종가 필드가 없으므로
+`adjusted_close`는 비워 두며, 이후 검증된 기업행동 조정 계층에서 계산해야 합니다.
+
+```text
+python -m investment_agents.cli collect-history --start-year 2021 --end-year 2025 --market-end-date 20260821
+python -m investment_agents.cli normalize-history --start-year 2021 --end-year 2025 --market-end-date 20260821
+```
+
 동일 원본을 다시 실행해도 파생 재무 레코드는 원자적으로 재구축되어 중복되지 않습니다.
 다음 단계는 표준 재무수치를 재무상태표·손익계산서·현금흐름표로 조립하고 핵심 비율을
 계산하는 Financial Statement Agent입니다.
+
+## OpenDART XBRL 표준계정
+
+국내 기업을 수집할 때 연결 재무제표용 BS·IS·CIS·CF·SCE taxonomy 양식도 함께
+저장합니다. 정규화된 재무수치는 원본 계정명과 함께 다음 매핑 상태를 보존합니다.
+
+- `canonical`: 내부 공통 계정으로 명시적으로 매핑됨
+- `official-taxonomy`: OpenDART 공식 taxonomy에서 확인됨
+- `standard-unverified`: 표준 형식이지만 현재 공식 양식에서 확인되지 않음
+- `custom`: 표준계정코드 미사용 기업 계정
+- `unmapped`: 아직 분류되지 않은 계정
+
+표준계정코드 미사용 행은 계정명을 고유 식별자에 포함하여 서로 다른 기업 계정이 하나로
+합쳐지지 않도록 처리합니다.
+
+## SEC 공식 데이터 대조
+
+SEC Company Facts 정규화 결과를 분기별 `SUB`, `NUM`, `TAG`, `PRE` 공식 데이터와
+대조할 수 있습니다. 분기 ZIP 전체를 데이터베이스에 넣지 않고 지정한 CIK의 행만 원본으로
+보존합니다.
+
+```text
+python -m investment_agents.cli collect-sec-dataset --cik 0000320193 --year 2026 --quarter 1
+python -m investment_agents.cli validate-sec-dataset --cik 0000320193 --year 2026 --quarter 1
+```
+
+Company Facts는 공식 분기 데이터셋보다 범위가 넓을 수 있으므로 대조 결과는 완전 일치
+여부가 아니라 동일 공시번호·태그·기간·단위·값의 교집합과 양쪽 전용 항목을 함께 표시합니다.
+SEC NUM의 4자리 소수 정밀도와 주당 금액 단위 표기는 대조 전용 규칙으로만 맞추며 원본값은
+변경하지 않습니다.
+
+## ALFRED 시점 데이터
+
+일반 FRED 수집은 시리즈의 전체 최신 이력을 저장합니다. 과거 분석에서는 특정 날짜에
+실제로 알려졌던 값을 별도 ALFRED 스냅샷으로 수집하고 `vintage_date`, 실시간 유효 종료일,
+공개시점을 보존합니다.
+
+```text
+python -m investment_agents.cli collect-alfred --series-id FEDFUNDS --vintage-date 2020-01-01 --observation-start 2019-01-01 --observation-end 2019-12-31
+python -m investment_agents.cli normalize-alfred --series-id FEDFUNDS --vintage-date 2020-01-01
+```

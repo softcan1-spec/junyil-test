@@ -3,6 +3,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
@@ -64,6 +65,14 @@ class FinancialFact(BaseModel):
     company: Company
     concept: str = Field(min_length=1)
     source_concept: str | None = None
+    source_label: str | None = None
+    mapping_status: Literal[
+        "canonical",
+        "official-taxonomy",
+        "standard-unverified",
+        "custom",
+        "unmapped",
+    ] = "unmapped"
     statement: str | None = None
     value: Decimal
     unit: str = Field(min_length=1)
@@ -91,6 +100,8 @@ class MacroObservation(BaseModel):
     value: Decimal
     unit: str = Field(min_length=1)
     frequency: str = Field(min_length=1)
+    vintage_date: date | None = None
+    realtime_end: date | None = None
     provenance: Provenance
 
 
@@ -108,3 +119,34 @@ class MarketQuote(BaseModel):
     change_percent: Decimal | None = None
     volume: Decimal | None = Field(default=None, ge=0)
     provenance: Provenance
+
+
+class MarketBar(BaseModel):
+    """A historical OHLCV bar with explicit corporate-action indicators."""
+
+    model_config = ConfigDict(frozen=True)
+
+    symbol: str = Field(pattern=r"^\d{6}$")
+    market: str = Field(min_length=1, max_length=10)
+    trading_date: date
+    open: Decimal = Field(ge=0)
+    high: Decimal = Field(ge=0)
+    low: Decimal = Field(ge=0)
+    close: Decimal = Field(ge=0)
+    volume: Decimal = Field(ge=0)
+    trading_value: Decimal | None = Field(default=None, ge=0)
+    reference_price: Decimal | None = Field(default=None, ge=0)
+    adjusted_close: Decimal | None = Field(default=None, ge=0)
+    volume_adjustment_ratio: Decimal | None = Field(default=None, ge=0)
+    ex_rights_code: str | None = None
+    face_value_change_code: str | None = None
+    currency: str = Field(default="KRW", min_length=3, max_length=3)
+    provenance: Provenance
+
+    @model_validator(mode="after")
+    def prices_must_be_consistent(self) -> "MarketBar":
+        if self.high < max(self.open, self.low, self.close):
+            raise ValueError("high must be greater than or equal to open, low, and close")
+        if self.low > min(self.open, self.high, self.close):
+            raise ValueError("low must be less than or equal to open, high, and close")
+        return self

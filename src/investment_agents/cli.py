@@ -10,13 +10,24 @@ from investment_agents.agents import (
     DataCollectorAgent,
     NormalizationAgent,
     NormalizationReport,
+    SecDatasetReconciliationAgent,
+    alfred_collection_tasks,
     dart_collection_tasks,
+    dart_historical_collection_tasks,
     fred_collection_tasks,
     nhplug_collection_tasks,
+    nhplug_history_collection_tasks,
     sec_collection_tasks,
+    sec_dataset_collection_tasks,
 )
 from investment_agents.config import settings
-from investment_agents.connectors import DartClient, FredClient, NhplugMarketClient, SecClient
+from investment_agents.connectors import (
+    DartClient,
+    FredClient,
+    NhplugMarketClient,
+    SecClient,
+    SecFinancialStatementDatasetClient,
+)
 from investment_agents.storage import SqliteStore
 
 
@@ -163,6 +174,87 @@ def collect_sec(cik: str) -> None:
     _print_collection_report(report)
 
 
+def collect_sec_dataset(*, cik: str, year: int, quarter: int) -> None:
+    with (
+        SecFinancialStatementDatasetClient(settings.sec_user_agent) as sec_dataset,
+        SqliteStore(_database_path()) as store,
+    ):
+        report = DataCollectorAgent(store).collect(
+            sec_dataset_collection_tasks(
+                sec_dataset,
+                cik=cik,
+                year=year,
+                quarter=quarter,
+            ),
+            request={
+                "kind": "sec-financial-statement-dataset",
+                "cik": SecClient.normalize_cik(cik),
+                "year": year,
+                "quarter": quarter,
+            },
+        )
+    _print_collection_report(report)
+
+
+def validate_sec_dataset(*, cik: str, year: int, quarter: int) -> None:
+    with SqliteStore(_database_path()) as store:
+        result = SecDatasetReconciliationAgent(store).reconcile(
+            cik=cik,
+            year=year,
+            quarter=quarter,
+        )
+    print(
+        "SEC 공식 데이터 대조: "
+        f"일치 {result.matched_facts} / 정규화 {result.normalized_facts} "
+        f"(일치율 {result.coverage:.1%}) / 공식자료 {result.official_facts}"
+    )
+    print(
+        f"- Company Facts에만 존재: {result.normalized_only} / "
+        f"공식 분기 데이터셋에만 존재: {result.official_only}"
+    )
+
+
+def collect_alfred(
+    *,
+    series_ids: list[str],
+    vintage_date: str,
+    observation_start: str | None,
+    observation_end: str | None,
+) -> None:
+    if not settings.fred_api_key:
+        raise SystemExit("FRED_API_KEY가 없습니다. 로컬 .env 파일에 키를 입력하세요.")
+    with FredClient(settings.fred_api_key) as fred, SqliteStore(_database_path()) as store:
+        report = DataCollectorAgent(store).collect(
+            alfred_collection_tasks(
+                fred,
+                series_ids=series_ids,
+                vintage_date=vintage_date,
+                observation_start=observation_start,
+                observation_end=observation_end,
+            ),
+            request={
+                "kind": "alfred-point-in-time",
+                "series_ids": series_ids,
+                "vintage_date": vintage_date,
+                "observation_start": observation_start,
+                "observation_end": observation_end,
+            },
+        )
+    _print_collection_report(report)
+
+
+def normalize_alfred(*, series_ids: list[str], vintage_date: str) -> None:
+    dataset = f"alfred-observations-{vintage_date}"
+    with SqliteStore(_database_path()) as store:
+        agent = NormalizationAgent(store)
+        results = [
+            agent.normalize_fred(series_id=series_id, observations_dataset=dataset)
+            for series_id in series_ids
+        ]
+        report = NormalizationReport(results=results)
+    print(f"ALFRED 표준화 완료: 레코드 {report.records_written}개 / 이슈 {report.issues}개")
+
+
 def normalize_data(
     *,
     corp_code: str,
@@ -187,6 +279,85 @@ def normalize_data(
         print(
             f"- {result.source.value}: 레코드 {result.records_written}개 / 이슈 {result.issues}개"
         )
+
+
+def collect_history(
+    *,
+    corp_code: str,
+    symbol: str,
+    start_year: int,
+    end_year: int,
+    market_end_date: str,
+    market_count: int,
+) -> None:
+    if not settings.dart_api_key:
+        raise SystemExit("DART_API_KEY가 없습니다. 로컬 .env 파일에 키를 입력하세요.")
+    if not settings.nhplug_app_key or not settings.nhplug_app_secret:
+        raise SystemExit("NHPLUG_APP_KEY 또는 NHPLUG_APP_SECRET이 .env에 없습니다.")
+    with DartClient(settings.dart_api_key) as dart, SqliteStore(_database_path()) as store:
+        market = NhplugMarketClient(trading_enabled=False)
+        tasks = [
+            *dart_historical_collection_tasks(
+                dart,
+                corp_code=corp_code,
+                start_year=start_year,
+                end_year=end_year,
+            ),
+            *nhplug_history_collection_tasks(
+                market,
+                symbol=symbol,
+                end_date=market_end_date,
+                count=market_count,
+            ),
+        ]
+        report = DataCollectorAgent(store).collect(
+            tasks,
+            request={
+                "kind": "korea-history",
+                "corp_code": corp_code,
+                "symbol": symbol,
+                "start_year": start_year,
+                "end_year": end_year,
+                "market_end_date": market_end_date,
+                "market_count": market_count,
+            },
+        )
+    _print_collection_report(report)
+
+
+def normalize_history(
+    *,
+    corp_code: str,
+    symbol: str,
+    start_year: int,
+    end_year: int,
+    market_end_date: str,
+) -> None:
+    report_codes = ("11013", "11012", "11014", "11011")
+    with SqliteStore(_database_path()) as store:
+        agent = NormalizationAgent(store)
+        results = []
+        for year in range(start_year, end_year + 1):
+            for report_code in report_codes:
+                try:
+                    results.append(
+                        agent.normalize_dart(
+                            corp_code=corp_code,
+                            business_year=year,
+                            report_code=report_code,
+                        )
+                    )
+                except ValueError as exc:
+                    if "수집된 원본이 없습니다" not in str(exc):
+                        raise
+        results.append(
+            agent.normalize_market_history(symbol=symbol, end_date=market_end_date)
+        )
+        report = NormalizationReport(results=results)
+    print(
+        f"과거 데이터 표준화 완료: 레코드 {report.records_written}개 / "
+        f"검증 이슈 {report.issues}개"
+    )
 
 
 def main() -> None:
@@ -242,6 +413,50 @@ def main() -> None:
     )
     collect_sec_parser.add_argument("--cik", default="0000320193", help="SEC CIK")
 
+    sec_dataset_parser = subparsers.add_parser(
+        "collect-sec-dataset",
+        help="SEC 공식 분기 Financial Statement Data Set 수집",
+    )
+    sec_dataset_parser.add_argument("--cik", default="0000320193", help="SEC CIK")
+    sec_dataset_parser.add_argument("--year", type=int, required=True, help="달력 연도")
+    sec_dataset_parser.add_argument(
+        "--quarter", type=int, choices=(1, 2, 3, 4), required=True, help="달력 분기"
+    )
+
+    sec_validate_parser = subparsers.add_parser(
+        "validate-sec-dataset",
+        help="정규화 SEC facts를 공식 분기 데이터셋과 대조",
+    )
+    sec_validate_parser.add_argument("--cik", default="0000320193", help="SEC CIK")
+    sec_validate_parser.add_argument("--year", type=int, required=True, help="달력 연도")
+    sec_validate_parser.add_argument(
+        "--quarter", type=int, choices=(1, 2, 3, 4), required=True, help="달력 분기"
+    )
+
+    alfred_parser = subparsers.add_parser(
+        "collect-alfred",
+        help="특정 날짜 당시 알려진 ALFRED 시계열 수집",
+    )
+    alfred_parser.add_argument(
+        "--series-id", action="append", required=True, help="FRED 시리즈 ID(반복 가능)"
+    )
+    alfred_parser.add_argument(
+        "--vintage-date", required=True, help="당시 정보 기준일 YYYY-MM-DD"
+    )
+    alfred_parser.add_argument("--observation-start", default=None, help="관측 시작일")
+    alfred_parser.add_argument("--observation-end", default=None, help="관측 종료일")
+
+    normalize_alfred_parser = subparsers.add_parser(
+        "normalize-alfred",
+        help="수집된 ALFRED 시점 데이터를 표준화",
+    )
+    normalize_alfred_parser.add_argument(
+        "--series-id", action="append", required=True, help="FRED 시리즈 ID(반복 가능)"
+    )
+    normalize_alfred_parser.add_argument(
+        "--vintage-date", required=True, help="수집한 정보 기준일 YYYY-MM-DD"
+    )
+
     normalize_parser = subparsers.add_parser(
         "normalize",
         help="저장된 원본을 검증된 공통 데이터 모델로 변환",
@@ -266,6 +481,29 @@ def main() -> None:
         help="SEC XBRL도 정규화할 경우 CIK 지정",
     )
 
+    history_parser = subparsers.add_parser(
+        "collect-history",
+        help="DART 다기간 재무·배당·주식수와 NHPLUG 일봉 수집",
+    )
+    history_parser.add_argument("--corp-code", default="00126380")
+    history_parser.add_argument("--symbol", default="005930")
+    history_parser.add_argument("--start-year", type=int, default=today.year - 5)
+    history_parser.add_argument("--end-year", type=int, default=today.year - 1)
+    history_parser.add_argument("--market-end-date", default=today.strftime("%Y%m%d"))
+    history_parser.add_argument("--market-count", type=int, default=2500)
+
+    normalize_history_parser = subparsers.add_parser(
+        "normalize-history",
+        help="수집된 DART 다기간 재무와 NHPLUG 일봉 표준화",
+    )
+    normalize_history_parser.add_argument("--corp-code", default="00126380")
+    normalize_history_parser.add_argument("--symbol", default="005930")
+    normalize_history_parser.add_argument("--start-year", type=int, default=today.year - 5)
+    normalize_history_parser.add_argument("--end-year", type=int, default=today.year - 1)
+    normalize_history_parser.add_argument(
+        "--market-end-date", default=today.strftime("%Y%m%d")
+    )
+
     args = parser.parse_args()
     if args.command == "check-dart":
         check_dart(args.corp_code)
@@ -286,6 +524,19 @@ def main() -> None:
         )
     elif args.command == "collect-sec":
         collect_sec(args.cik)
+    elif args.command == "collect-sec-dataset":
+        collect_sec_dataset(cik=args.cik, year=args.year, quarter=args.quarter)
+    elif args.command == "validate-sec-dataset":
+        validate_sec_dataset(cik=args.cik, year=args.year, quarter=args.quarter)
+    elif args.command == "collect-alfred":
+        collect_alfred(
+            series_ids=args.series_id,
+            vintage_date=args.vintage_date,
+            observation_start=args.observation_start,
+            observation_end=args.observation_end,
+        )
+    elif args.command == "normalize-alfred":
+        normalize_alfred(series_ids=args.series_id, vintage_date=args.vintage_date)
     elif args.command == "normalize":
         normalize_data(
             corp_code=args.corp_code,
@@ -293,6 +544,23 @@ def main() -> None:
             business_year=args.business_year,
             fred_series=args.fred_series,
             sec_cik=args.sec_cik,
+        )
+    elif args.command == "collect-history":
+        collect_history(
+            corp_code=args.corp_code,
+            symbol=args.symbol,
+            start_year=args.start_year,
+            end_year=args.end_year,
+            market_end_date=args.market_end_date,
+            market_count=args.market_count,
+        )
+    elif args.command == "normalize-history":
+        normalize_history(
+            corp_code=args.corp_code,
+            symbol=args.symbol,
+            start_year=args.start_year,
+            end_year=args.end_year,
+            market_end_date=args.market_end_date,
         )
 
 

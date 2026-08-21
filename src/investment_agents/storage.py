@@ -11,7 +11,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
-from investment_agents.domain import FinancialFact, MacroObservation, MarketQuote
+from investment_agents.domain import FinancialFact, MacroObservation, MarketBar, MarketQuote
 
 
 @dataclass(frozen=True)
@@ -112,6 +112,8 @@ class SqliteStore:
                 company_key TEXT NOT NULL,
                 concept TEXT NOT NULL,
                 source_concept TEXT,
+                source_label TEXT,
+                mapping_status TEXT NOT NULL DEFAULT 'unmapped',
                 statement TEXT,
                 value TEXT NOT NULL,
                 unit TEXT NOT NULL,
@@ -142,6 +144,8 @@ class SqliteStore:
                 value TEXT NOT NULL,
                 unit TEXT NOT NULL,
                 frequency TEXT NOT NULL,
+                vintage_date TEXT,
+                realtime_end TEXT,
                 source_url TEXT NOT NULL,
                 source_record_id TEXT,
                 raw_payload_id INTEGER NOT NULL REFERENCES raw_payloads(id),
@@ -173,6 +177,34 @@ class SqliteStore:
             CREATE INDEX IF NOT EXISTS idx_market_quote_lookup
                 ON market_quotes(symbol, market, observed_at DESC);
 
+            CREATE TABLE IF NOT EXISTS market_bars (
+                id INTEGER PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                market TEXT NOT NULL,
+                trading_date TEXT NOT NULL,
+                open_value TEXT NOT NULL,
+                high_value TEXT NOT NULL,
+                low_value TEXT NOT NULL,
+                close_value TEXT NOT NULL,
+                adjusted_close TEXT,
+                volume TEXT NOT NULL,
+                trading_value TEXT,
+                reference_price TEXT,
+                volume_adjustment_ratio TEXT,
+                ex_rights_code TEXT,
+                face_value_change_code TEXT,
+                currency TEXT NOT NULL,
+                source_url TEXT NOT NULL,
+                source_record_id TEXT,
+                raw_payload_id INTEGER NOT NULL REFERENCES raw_payloads(id),
+                retrieved_at TEXT NOT NULL,
+                known_at TEXT NOT NULL,
+                UNIQUE(raw_payload_id, symbol, market, trading_date)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_market_bar_lookup
+                ON market_bars(symbol, market, trading_date DESC);
+
             CREATE TABLE IF NOT EXISTS normalization_issues (
                 id INTEGER PRIMARY KEY,
                 raw_payload_id INTEGER NOT NULL REFERENCES raw_payloads(id),
@@ -186,8 +218,14 @@ class SqliteStore:
             """
         )
         self._ensure_column("financial_facts", "source_concept", "TEXT")
+        self._ensure_column("financial_facts", "source_label", "TEXT")
+        self._ensure_column(
+            "financial_facts", "mapping_status", "TEXT NOT NULL DEFAULT 'unmapped'"
+        )
         self._ensure_column("financial_facts", "statement", "TEXT")
         self._ensure_column("financial_facts", "raw_payload_id", "INTEGER")
+        self._ensure_column("macro_observations", "vintage_date", "TEXT")
+        self._ensure_column("macro_observations", "realtime_end", "TEXT")
         self._deduplicate_financial_facts()
         self.connection.execute(
             """
@@ -344,7 +382,7 @@ class SqliteStore:
                 """,
                 values,
             )
-            if cursor.lastrowid:
+            if cursor.rowcount == 1:
                 return int(cursor.lastrowid)
             row = self.connection.execute(
                 """
@@ -425,12 +463,13 @@ class SqliteStore:
                     company_key, concept, source_concept, statement,
                     value, unit, period_start, period_end,
                     fiscal_year, fiscal_period, is_consolidated, source,
-                    source_url, source_record_id, raw_payload_id, retrieved_at, known_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_url, source_record_id, raw_payload_id, retrieved_at, known_at,
+                    source_label, mapping_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 values,
             )
-            if cursor.lastrowid:
+            if cursor.rowcount == 1:
                 return int(cursor.lastrowid)
             row = self.connection.execute(
                 """
@@ -469,8 +508,9 @@ class SqliteStore:
                     company_key, concept, source_concept, statement,
                     value, unit, period_start, period_end,
                     fiscal_year, fiscal_period, is_consolidated, source,
-                    source_url, source_record_id, raw_payload_id, retrieved_at, known_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_url, source_record_id, raw_payload_id, retrieved_at, known_at,
+                    source_label, mapping_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 values,
             )
@@ -500,12 +540,25 @@ class SqliteStore:
             if values:
                 self.connection.executemany(
                     """
+                    DELETE FROM financial_facts
+                    WHERE company_key = ? AND source = ?
+                      AND fiscal_year IS ? AND fiscal_period IS ?
+                    """,
+                    {
+                        (value[0], value[11], value[8], value[9])
+                        for value in values
+                    },
+                )
+            if values:
+                self.connection.executemany(
+                    """
                     INSERT OR IGNORE INTO financial_facts (
                         company_key, concept, source_concept, statement,
                         value, unit, period_start, period_end,
                         fiscal_year, fiscal_period, is_consolidated, source,
-                        source_url, source_record_id, raw_payload_id, retrieved_at, known_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        source_url, source_record_id, raw_payload_id, retrieved_at, known_at,
+                        source_label, mapping_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     values,
                 )
@@ -534,6 +587,8 @@ class SqliteStore:
             fact.provenance.raw_payload_id,
             fact.provenance.retrieved_at.isoformat(),
             fact.provenance.known_at.isoformat(),
+            fact.source_label,
+            fact.mapping_status,
         )
 
     def save_macro_observation(self, observation: MacroObservation) -> int:
@@ -545,6 +600,8 @@ class SqliteStore:
             str(Decimal(observation.value)),
             observation.unit,
             observation.frequency,
+            observation.vintage_date.isoformat() if observation.vintage_date else None,
+            observation.realtime_end.isoformat() if observation.realtime_end else None,
             str(observation.provenance.source_url),
             observation.provenance.source_record_id,
             observation.provenance.raw_payload_id,
@@ -555,13 +612,14 @@ class SqliteStore:
             cursor = self.connection.execute(
                 """
                 INSERT OR IGNORE INTO macro_observations (
-                    series_id, observed_on, value, unit, frequency, source_url,
+                    series_id, observed_on, value, unit, frequency,
+                    vintage_date, realtime_end, source_url,
                     source_record_id, raw_payload_id, retrieved_at, known_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 values,
             )
-            if cursor.lastrowid:
+            if cursor.rowcount == 1:
                 return int(cursor.lastrowid)
             row = self.connection.execute(
                 """
@@ -569,7 +627,7 @@ class SqliteStore:
                 WHERE series_id = ? AND observed_on = ? AND known_at = ?
                   AND raw_payload_id = ?
                 """,
-                (values[0], values[1], values[9], values[7]),
+                (values[0], values[1], values[11], values[9]),
             ).fetchone()
         if row is None:
             raise RuntimeError("Failed to save or find macro observation")
@@ -603,7 +661,7 @@ class SqliteStore:
                 """,
                 values,
             )
-            if cursor.lastrowid:
+            if cursor.rowcount == 1:
                 return int(cursor.lastrowid)
             row = self.connection.execute(
                 """
@@ -615,6 +673,61 @@ class SqliteStore:
         if row is None:
             raise RuntimeError("Failed to save or find market quote")
         return int(row["id"])
+
+    def replace_market_bars(
+        self,
+        *,
+        raw_payload_id: int,
+        bars: Sequence[MarketBar],
+    ) -> int:
+        """Atomically rebuild historical bars derived from one raw response."""
+
+        if any(bar.provenance.raw_payload_id != raw_payload_id for bar in bars):
+            raise ValueError("replacement bars must match raw payload")
+        values = [
+            (
+                bar.symbol,
+                bar.market,
+                bar.trading_date.isoformat(),
+                str(Decimal(bar.open)),
+                str(Decimal(bar.high)),
+                str(Decimal(bar.low)),
+                str(Decimal(bar.close)),
+                str(Decimal(bar.adjusted_close)) if bar.adjusted_close is not None else None,
+                str(Decimal(bar.volume)),
+                str(Decimal(bar.trading_value)) if bar.trading_value is not None else None,
+                str(Decimal(bar.reference_price)) if bar.reference_price is not None else None,
+                str(Decimal(bar.volume_adjustment_ratio))
+                if bar.volume_adjustment_ratio is not None
+                else None,
+                bar.ex_rights_code,
+                bar.face_value_change_code,
+                bar.currency,
+                str(bar.provenance.source_url),
+                bar.provenance.source_record_id,
+                raw_payload_id,
+                bar.provenance.retrieved_at.isoformat(),
+                bar.provenance.known_at.isoformat(),
+            )
+            for bar in bars
+        ]
+        with self.connection:
+            self.connection.execute(
+                "DELETE FROM market_bars WHERE raw_payload_id = ?", (raw_payload_id,)
+            )
+            if values:
+                self.connection.executemany(
+                    """
+                    INSERT INTO market_bars (
+                        symbol, market, trading_date, open_value, high_value, low_value,
+                        close_value, adjusted_close, volume, trading_value, reference_price,
+                        volume_adjustment_ratio, ex_rights_code, face_value_change_code, currency,
+                        source_url, source_record_id, raw_payload_id, retrieved_at, known_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    values,
+                )
+        return len(values)
 
     def save_normalization_issue(
         self,
@@ -636,7 +749,7 @@ class SqliteStore:
                 """,
                 values,
             )
-            if cursor.lastrowid:
+            if cursor.rowcount == 1:
                 return int(cursor.lastrowid)
             row = self.connection.execute(
                 """

@@ -39,6 +39,31 @@ def test_raw_payload_is_deduplicated_and_retrievable(tmp_path) -> None:
     assert latest == payload
 
 
+def test_raw_payload_deduplication_does_not_reuse_unrelated_lastrowid(tmp_path) -> None:
+    known_at = datetime(2026, 8, 21, tzinfo=UTC)
+    payload = {"id": "GDP", "value": "1"}
+    with SqliteStore(tmp_path / "test.db") as store:
+        original_id = store.save_raw_payload(
+            source="fred",
+            endpoint="series",
+            entity_key="GDP",
+            payload=payload,
+            source_url="https://api.stlouisfed.org/fred/series",
+            known_at=known_at,
+        )
+        store.start_collection_run({"kind": "intervening-insert"})
+        duplicate_id = store.save_raw_payload(
+            source="fred",
+            endpoint="series",
+            entity_key="GDP",
+            payload=payload,
+            source_url="https://api.stlouisfed.org/fred/series",
+            known_at=known_at,
+        )
+
+    assert duplicate_id == original_id
+
+
 def test_financial_fact_preserves_decimal_and_is_deduplicated(tmp_path) -> None:
     database = tmp_path / "test.db"
     provenance = Provenance(

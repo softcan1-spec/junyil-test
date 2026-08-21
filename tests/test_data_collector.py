@@ -7,7 +7,9 @@ from investment_agents.agents import (
     CollectionRunStatus,
     CollectionTask,
     DataCollectorAgent,
+    dart_historical_collection_tasks,
     fred_collection_tasks,
+    nhplug_history_collection_tasks,
 )
 from investment_agents.connectors import FredApiError
 from investment_agents.domain import DataSource
@@ -100,6 +102,29 @@ def test_collector_rejects_duplicate_task_identity(tmp_path) -> None:
         DataCollectorAgent(store).collect([task, task], request={"kind": "test"})
 
 
+def test_collector_finalizes_run_when_unexpected_error_escapes(tmp_path) -> None:
+    def crash() -> dict[str, object]:
+        raise RuntimeError("unexpected storage or programming error")
+
+    task = CollectionTask(
+        source=DataSource.SEC,
+        dataset="unexpected",
+        entity_key="0000320193",
+        source_url="https://data.sec.gov/test",
+        fetch=crash,
+    )
+    with SqliteStore(tmp_path / "collector.db") as store:
+        with pytest.raises(RuntimeError, match="unexpected"):
+            DataCollectorAgent(store).collect([task], request={"kind": "test"})
+        row = store.connection.execute(
+            "SELECT status, finished_at FROM collection_runs ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["finished_at"] is not None
+
+
 def test_fred_task_builder_binds_each_series_id() -> None:
     class FakeFredClient:
         def get_series(self, series_id: str) -> dict[str, str]:
@@ -112,3 +137,53 @@ def test_fred_task_builder_binds_each_series_id() -> None:
 
     assert tasks[0].fetch()["id"] == "GDP"
     assert tasks[2].fetch()["id"] == "FEDFUNDS"
+
+
+def test_dart_historical_tasks_bind_year_and_report_code() -> None:
+    class FakeDartClient:
+        def get_company(self, corp_code: str) -> dict[str, str]:
+            return {"corp_code": corp_code}
+
+        def get_xbrl_taxonomy(self, statement_type: str) -> list[dict[str, str]]:
+            return [{"statement_type": statement_type}]
+
+        def get_financial_statements(self, **kwargs: object) -> list[dict[str, object]]:
+            return [kwargs]
+
+        def get_share_counts(self, **kwargs: object) -> list[dict[str, object]]:
+            return [kwargs]
+
+        def get_dividends(self, **kwargs: object) -> list[dict[str, object]]:
+            return [kwargs]
+
+        def get_capital_changes(self, **kwargs: object) -> list[dict[str, object]]:
+            return [kwargs]
+
+    tasks = dart_historical_collection_tasks(
+        FakeDartClient(),
+        corp_code="00126380",
+        start_year=2024,
+        end_year=2025,
+        report_codes=("11011",),
+    )
+    financial_tasks = [task for task in tasks if task.dataset.startswith("financial-")]
+
+    assert [task.dataset for task in financial_tasks] == [
+        "financial-statements-2024-11011",
+        "financial-statements-2025-11011",
+    ]
+    assert financial_tasks[0].fetch()["list"][0]["business_year"] == 2024
+    assert financial_tasks[1].fetch()["list"][0]["business_year"] == 2025
+
+
+def test_nhplug_history_task_binds_end_date() -> None:
+    class FakeMarketClient:
+        def get_domestic_period_prices(self, symbol: str, **kwargs: object) -> dict[str, object]:
+            return {"symbol": symbol, **kwargs}
+
+    task = nhplug_history_collection_tasks(
+        FakeMarketClient(), symbol="005930", end_date="20260821", count=500
+    )[0]
+
+    assert task.dataset == "period-prices-20260821"
+    assert task.fetch()["end_date"] == "20260821"

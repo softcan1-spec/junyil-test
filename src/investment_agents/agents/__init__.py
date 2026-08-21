@@ -7,15 +7,23 @@ from investment_agents.agents.data_collector import (
     CollectionRunStatus,
     CollectionTask,
     DataCollectorAgent,
+    alfred_collection_tasks,
     dart_collection_tasks,
+    dart_historical_collection_tasks,
     fred_collection_tasks,
     nhplug_collection_tasks,
+    nhplug_history_collection_tasks,
     sec_collection_tasks,
+    sec_dataset_collection_tasks,
 )
 from investment_agents.agents.normalization import (
     NormalizationAgent,
     NormalizationReport,
     NormalizationResult,
+)
+from investment_agents.agents.sec_reconciliation import (
+    SecDatasetReconciliationAgent,
+    SecReconciliationResult,
 )
 
 __all__ = [
@@ -28,8 +36,14 @@ __all__ = [
     "NormalizationAgent",
     "NormalizationReport",
     "NormalizationResult",
+    "SecDatasetReconciliationAgent",
+    "SecReconciliationResult",
+    "alfred_collection_tasks",
     "dart_collection_tasks",
+    "dart_historical_collection_tasks",
     "fred_collection_tasks",
     "nhplug_collection_tasks",
+    "nhplug_history_collection_tasks",
     "sec_collection_tasks",
+    "sec_dataset_collection_tasks",
 ]

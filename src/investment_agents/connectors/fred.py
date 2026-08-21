@@ -1,6 +1,7 @@
 """FRED/ALFRED API client with sanitized errors."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from datetime import date
 from typing import Any, Self
 
 import httpx
@@ -83,10 +84,21 @@ class FredClient:
         observation_end: str | None = None,
         realtime_start: str | None = None,
         realtime_end: str | None = None,
+        vintage_dates: Sequence[str] | None = None,
+        output_type: int = 1,
         limit: int | None = None,
         sort_order: str = "asc",
     ) -> list[dict[str, Any]]:
         """Return FRED observations, optionally pinned to an ALFRED vintage."""
+
+        if vintage_dates and (realtime_start or realtime_end):
+            raise ValueError("vintage_dates cannot be combined with a real-time period")
+        if output_type not in {1, 2, 3, 4}:
+            raise ValueError("FRED output_type must be between 1 and 4")
+        if sort_order not in {"asc", "desc"}:
+            raise ValueError("FRED sort_order must be asc or desc")
+        for vintage_date in vintage_dates or ():
+            date.fromisoformat(vintage_date)
 
         params = {"series_id": series_id, "sort_order": sort_order}
         optional = {
@@ -94,8 +106,33 @@ class FredClient:
             "observation_end": observation_end,
             "realtime_start": realtime_start,
             "realtime_end": realtime_end,
+            "vintage_dates": ",".join(vintage_dates) if vintage_dates else None,
+            "output_type": str(output_type),
             "limit": str(limit) if limit is not None else None,
         }
         params.update({key: value for key, value in optional.items() if value is not None})
         payload = self._get_json("series/observations", params)
         return list(payload.get("observations", []))
+
+    def get_vintage_dates(
+        self,
+        series_id: str,
+        *,
+        realtime_start: str | None = None,
+        realtime_end: str | None = None,
+        limit: int | None = None,
+        sort_order: str = "asc",
+    ) -> list[str]:
+        """Return dates when a series was first published or revised."""
+
+        if sort_order not in {"asc", "desc"}:
+            raise ValueError("FRED sort_order must be asc or desc")
+        optional = {
+            "realtime_start": realtime_start,
+            "realtime_end": realtime_end,
+            "limit": str(limit) if limit is not None else None,
+        }
+        params = {"series_id": series_id, "sort_order": sort_order}
+        params.update({key: value for key, value in optional.items() if value is not None})
+        payload = self._get_json("series/vintagedates", params)
+        return [str(value) for value in payload.get("vintage_dates", [])]

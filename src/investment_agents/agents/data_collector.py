@@ -17,6 +17,7 @@ from investment_agents.connectors import (
     NhplugMarketClient,
     SecApiError,
     SecClient,
+    SecFinancialStatementDatasetClient,
 )
 from investment_agents.domain import DataSource
 from investment_agents.storage import SqliteStore
@@ -91,7 +92,11 @@ class DataCollectorAgent:
 
         started_at = datetime.now(UTC)
         run_id = self._store.start_collection_run(request, started_at=started_at)
-        results = [self._execute_task(run_id, task) for task in tasks]
+        try:
+            results = [self._execute_task(run_id, task) for task in tasks]
+        except Exception:
+            self._store.finish_collection_run(run_id, status=CollectionRunStatus.FAILED.value)
+            raise
         finished_at = datetime.now(UTC)
         status = self._run_status(results)
         self._store.finish_collection_run(run_id, status=status.value, finished_at=finished_at)
@@ -185,7 +190,7 @@ def dart_collection_tasks(
     """Build OpenDART company, filing, and annual-statement fetches."""
 
     base_url = "https://opendart.fss.or.kr/api/"
-    return [
+    tasks = [
         CollectionTask(
             source=DataSource.DART,
             dataset="company",
@@ -219,10 +224,127 @@ def dart_collection_tasks(
             },
         ),
     ]
+    for statement_type in ("BS1", "IS1", "CIS1", "CF1", "SCE1"):
+        tasks.append(
+            CollectionTask(
+                source=DataSource.DART,
+                dataset=f"xbrl-taxonomy-{statement_type}",
+                entity_key=statement_type,
+                source_url=f"{base_url}xbrlTaxonomy.json",
+                fetch=lambda statement_type=statement_type: {
+                    "list": client.get_xbrl_taxonomy(statement_type)
+                },
+            )
+        )
+    return tasks
+
+
+def dart_historical_collection_tasks(
+    client: DartClient,
+    *,
+    corp_code: str,
+    start_year: int,
+    end_year: int,
+    report_codes: Sequence[str] = ("11013", "11012", "11014", "11011"),
+) -> list[CollectionTask]:
+    """Build 5–10 year annual/interim statements and shareholder-data fetches."""
+
+    if start_year > end_year:
+        raise ValueError("start_year must not be after end_year")
+    if start_year < 2015:
+        raise ValueError("OpenDART periodic data is available from 2015")
+    if not report_codes:
+        raise ValueError("at least one report code is required")
+    base_url = "https://opendart.fss.or.kr/api/"
+    tasks: list[CollectionTask] = [
+        CollectionTask(
+            source=DataSource.DART,
+            dataset="company",
+            entity_key=corp_code,
+            source_url=f"{base_url}company.json",
+            fetch=lambda: client.get_company(corp_code),
+        )
+    ]
+    for statement_type in ("BS1", "IS1", "CIS1", "CF1", "SCE1"):
+        tasks.append(
+            CollectionTask(
+                source=DataSource.DART,
+                dataset=f"xbrl-taxonomy-{statement_type}",
+                entity_key=statement_type,
+                source_url=f"{base_url}xbrlTaxonomy.json",
+                fetch=lambda statement_type=statement_type: {
+                    "list": client.get_xbrl_taxonomy(statement_type)
+                },
+            )
+        )
+    for year in range(start_year, end_year + 1):
+        for report_code in report_codes:
+            suffix = f"{year}-{report_code}"
+            tasks.extend(
+                [
+                    CollectionTask(
+                        source=DataSource.DART,
+                        dataset=f"financial-statements-{suffix}",
+                        entity_key=corp_code,
+                        source_url=f"{base_url}fnlttSinglAcntAll.json",
+                        fetch=lambda year=year, report_code=report_code: {
+                            "report_code": report_code,
+                            "list": client.get_financial_statements(
+                                corp_code=corp_code,
+                                business_year=year,
+                                report_code=report_code,
+                            ),
+                        },
+                    ),
+                    CollectionTask(
+                        source=DataSource.DART,
+                        dataset=f"share-counts-{suffix}",
+                        entity_key=corp_code,
+                        source_url=f"{base_url}stockTotqySttus.json",
+                        fetch=lambda year=year, report_code=report_code: {
+                            "report_code": report_code,
+                            "list": client.get_share_counts(
+                                corp_code=corp_code,
+                                business_year=year,
+                                report_code=report_code,
+                            ),
+                        },
+                    ),
+                    CollectionTask(
+                        source=DataSource.DART,
+                        dataset=f"dividends-{suffix}",
+                        entity_key=corp_code,
+                        source_url=f"{base_url}alotMatter.json",
+                        fetch=lambda year=year, report_code=report_code: {
+                            "report_code": report_code,
+                            "list": client.get_dividends(
+                                corp_code=corp_code,
+                                business_year=year,
+                                report_code=report_code,
+                            ),
+                        },
+                    ),
+                    CollectionTask(
+                        source=DataSource.DART,
+                        dataset=f"capital-changes-{suffix}",
+                        entity_key=corp_code,
+                        source_url=f"{base_url}irdsSttus.json",
+                        fetch=lambda year=year, report_code=report_code: {
+                            "report_code": report_code,
+                            "list": client.get_capital_changes(
+                                corp_code=corp_code,
+                                business_year=year,
+                                report_code=report_code,
+                            ),
+                        },
+                    ),
+                ]
+            )
+    return tasks
 
 
 def fred_collection_tasks(client: FredClient, *, series_ids: Sequence[str]) -> list[CollectionTask]:
-    """Build metadata and latest-observation fetches for FRED series."""
+    """Build metadata and complete latest-vintage fetches for FRED series."""
 
     tasks: list[CollectionTask] = []
     for series_id in series_ids:
@@ -243,9 +365,53 @@ def fred_collection_tasks(client: FredClient, *, series_ids: Sequence[str]) -> l
                     fetch=lambda series_id=series_id: {
                         "observations": client.get_observations(
                             series_id,
-                            limit=100,
-                            sort_order="desc",
+                            sort_order="asc",
                         )
+                    },
+                ),
+            ]
+        )
+    return tasks
+
+
+def alfred_collection_tasks(
+    client: FredClient,
+    *,
+    series_ids: Sequence[str],
+    vintage_date: str,
+    observation_start: str | None = None,
+    observation_end: str | None = None,
+) -> list[CollectionTask]:
+    """Build point-in-time ALFRED snapshots as known on one vintage date."""
+
+    tasks: list[CollectionTask] = []
+    dataset = f"alfred-observations-{vintage_date}"
+    for series_id in series_ids:
+        tasks.extend(
+            [
+                CollectionTask(
+                    source=DataSource.FRED,
+                    dataset="series",
+                    entity_key=series_id,
+                    source_url="https://api.stlouisfed.org/fred/series",
+                    fetch=lambda series_id=series_id: client.get_series(series_id),
+                ),
+                CollectionTask(
+                    source=DataSource.FRED,
+                    dataset=dataset,
+                    entity_key=series_id,
+                    source_url="https://api.stlouisfed.org/fred/series/observations",
+                    fetch=lambda series_id=series_id: {
+                        "mode": "alfred-point-in-time",
+                        "vintage_date": vintage_date,
+                        "observations": client.get_observations(
+                            series_id,
+                            observation_start=observation_start,
+                            observation_end=observation_end,
+                            vintage_dates=[vintage_date],
+                            output_type=1,
+                            sort_order="asc",
+                        ),
                     },
                 ),
             ]
@@ -272,6 +438,33 @@ def nhplug_collection_tasks(
     ]
 
 
+def nhplug_history_collection_tasks(
+    client: NhplugMarketClient,
+    *,
+    symbol: str,
+    end_date: str,
+    count: int = 2500,
+    market: str = "KRX",
+) -> list[CollectionTask]:
+    """Build one read-only daily OHLCV/corporate-action indicator fetch."""
+
+    return [
+        CollectionTask(
+            source=DataSource.MARKET,
+            dataset=f"period-prices-{end_date}",
+            entity_key=f"{market}:{symbol}",
+            source_url="https://api.nhplug.com:8443/krstock/quote/v1/period",
+            fetch=lambda: client.get_domestic_period_prices(
+                symbol,
+                market=market,
+                end_date=end_date,
+                count=count,
+                interval="1",
+            ),
+        )
+    ]
+
+
 def sec_collection_tasks(client: SecClient, *, cik: str) -> list[CollectionTask]:
     """Build SEC submissions and XBRL company-facts fetches."""
 
@@ -291,4 +484,34 @@ def sec_collection_tasks(client: SecClient, *, cik: str) -> list[CollectionTask]
             source_url=(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{normalized_cik}.json"),
             fetch=lambda: client.get_company_facts(normalized_cik),
         ),
+    ]
+
+
+def sec_dataset_collection_tasks(
+    client: SecFinancialStatementDatasetClient,
+    *,
+    cik: str,
+    year: int,
+    quarter: int,
+) -> list[CollectionTask]:
+    """Build a filtered official SEC quarterly dataset fetch for one filer."""
+
+    normalized_cik = SecClient.normalize_cik(cik)
+    dataset = f"financial-statement-dataset-{year}q{quarter}"
+    source_url = (
+        "https://www.sec.gov/files/dera/data/financial-statement-data-sets/"
+        f"{year}q{quarter}.zip"
+    )
+    return [
+        CollectionTask(
+            source=DataSource.SEC,
+            dataset=dataset,
+            entity_key=normalized_cik,
+            source_url=source_url,
+            fetch=lambda: client.get_company_dataset(
+                year=year,
+                quarter=quarter,
+                cik=normalized_cik,
+            ),
+        )
     ]

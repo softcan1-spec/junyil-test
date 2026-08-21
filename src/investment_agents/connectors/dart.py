@@ -23,6 +23,8 @@ class DartClient:
     """Small synchronous client for the OpenDART JSON endpoints."""
 
     base_url = "https://opendart.fss.or.kr/api/"
+    taxonomy_statement_types = frozenset({"BS1", "IS1", "CIS1", "CF1", "SCE1"})
+    report_codes = frozenset({"11011", "11012", "11013", "11014"})
 
     def __init__(
         self,
@@ -121,6 +123,7 @@ class DartClient:
         CFS (consolidated financial statements).
         """
 
+        self._validate_period_request(corp_code, business_year, report_code)
         payload = self._get_json(
             "fnlttSinglAcntAll.json",
             {
@@ -129,6 +132,70 @@ class DartClient:
                 "reprt_code": report_code,
                 "fs_div": statement_scope,
             },
+            no_data_is_empty=True,
+        )
+        return list(payload.get("list", []))
+
+    def get_share_counts(
+        self, *, corp_code: str, business_year: int, report_code: str = "11011"
+    ) -> list[dict[str, Any]]:
+        """Return issued, treasury, and circulating share counts."""
+
+        return self._get_periodic_report_rows(
+            "stockTotqySttus.json", corp_code, business_year, report_code
+        )
+
+    def get_dividends(
+        self, *, corp_code: str, business_year: int, report_code: str = "11011"
+    ) -> list[dict[str, Any]]:
+        """Return dividend disclosures from a periodic report."""
+
+        return self._get_periodic_report_rows(
+            "alotMatter.json", corp_code, business_year, report_code
+        )
+
+    def get_capital_changes(
+        self, *, corp_code: str, business_year: int, report_code: str = "11011"
+    ) -> list[dict[str, Any]]:
+        """Return capital increases and reductions from a periodic report."""
+
+        return self._get_periodic_report_rows(
+            "irdsSttus.json", corp_code, business_year, report_code
+        )
+
+    def _get_periodic_report_rows(
+        self, endpoint: str, corp_code: str, business_year: int, report_code: str
+    ) -> list[dict[str, Any]]:
+        self._validate_period_request(corp_code, business_year, report_code)
+        payload = self._get_json(
+            endpoint,
+            {
+                "corp_code": corp_code,
+                "bsns_year": str(business_year),
+                "reprt_code": report_code,
+            },
+            no_data_is_empty=True,
+        )
+        return list(payload.get("list", []))
+
+    def _validate_period_request(
+        self, corp_code: str, business_year: int, report_code: str
+    ) -> None:
+        if len(corp_code) != 8 or not corp_code.isdigit():
+            raise ValueError("corp_code must be an eight-digit string")
+        if business_year < 2015:
+            raise ValueError("OpenDART periodic data is available from 2015")
+        if report_code not in self.report_codes:
+            raise ValueError(f"unsupported DART report code: {report_code}")
+
+    def get_xbrl_taxonomy(self, statement_type: str) -> list[dict[str, Any]]:
+        """Return OpenDART's official taxonomy template for one statement type."""
+
+        if statement_type not in self.taxonomy_statement_types:
+            raise ValueError(f"unsupported DART taxonomy statement type: {statement_type}")
+        payload = self._get_json(
+            "xbrlTaxonomy.json",
+            {"sj_div": statement_type},
             no_data_is_empty=True,
         )
         return list(payload.get("list", []))

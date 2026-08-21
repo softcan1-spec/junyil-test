@@ -53,3 +53,56 @@ def test_api_error_does_not_include_secret_key() -> None:
         client.get_company("00126380")
 
     assert secret not in str(error.value)
+
+
+def test_get_xbrl_taxonomy_uses_official_statement_type() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/xbrlTaxonomy.json"
+        assert request.url.params["sj_div"] == "BS1"
+        return httpx.Response(
+            200,
+            json={
+                "status": "000",
+                "list": [{"account_id": "ifrs_Assets", "label_kor": "자산총계"}],
+            },
+        )
+
+    with DartClient("x" * 40, transport=httpx.MockTransport(handler)) as client:
+        rows = client.get_xbrl_taxonomy("BS1")
+
+    assert rows[0]["account_id"] == "ifrs_Assets"
+
+
+def test_get_xbrl_taxonomy_rejects_unknown_statement_type() -> None:
+    with DartClient("x" * 40) as client, pytest.raises(ValueError, match="unsupported"):
+        client.get_xbrl_taxonomy("UNKNOWN")
+
+
+@pytest.mark.parametrize(
+    ("method_name", "endpoint"),
+    [
+        ("get_share_counts", "/api/stockTotqySttus.json"),
+        ("get_dividends", "/api/alotMatter.json"),
+        ("get_capital_changes", "/api/irdsSttus.json"),
+    ],
+)
+def test_periodic_report_apis_use_official_endpoints(
+    method_name: str, endpoint: str
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == endpoint
+        assert request.url.params["bsns_year"] == "2025"
+        assert request.url.params["reprt_code"] == "11011"
+        return httpx.Response(200, json={"status": "000", "list": [{"se": "합계"}]})
+
+    with DartClient("x" * 40, transport=httpx.MockTransport(handler)) as client:
+        rows = getattr(client, method_name)(
+            corp_code="00126380", business_year=2025
+        )
+
+    assert rows == [{"se": "합계"}]
+
+
+def test_periodic_report_rejects_pre_2015_year() -> None:
+    with DartClient("x" * 40) as client, pytest.raises(ValueError, match="2015"):
+        client.get_dividends(corp_code="00126380", business_year=2014)

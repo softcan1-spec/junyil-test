@@ -6,6 +6,7 @@ from investment_agents.domain.models import (
     Filing,
     FinancialFact,
     MacroObservation,
+    MarketBar,
     MarketQuote,
     Provenance,
 )
@@ -16,6 +17,7 @@ __all__ = [
     "Filing",
     "FinancialFact",
     "MacroObservation",
+    "MarketBar",
     "MarketQuote",
     "Provenance",
 ]
